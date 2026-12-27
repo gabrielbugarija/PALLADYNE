@@ -102,9 +102,9 @@ class ContextManager:
             }
         ]
 
-    def ollama_options(self) -> dict[str, int]:
-
+    def ollama_options(self) -> dict[str, int | float]:
         return {
-            "num_ctx": self.context_window,
-            "num_predict": self.max_output_tokens
-        }
+        "num_ctx": self.context_window,
+        "num_predict": self.max_output_tokens,
+        "temperature": TEMPERATURE
+    }
