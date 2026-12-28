@@ -1,224 +1,140 @@
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+"""Lazy, order-preserving packing of prioritized Git patches."""
+
+from collections.abc import Iterable, Iterator, Mapping
+import json
 import re
 
 from context_manager import ContextManager
+from exclusions import exclusion_reason
+from models import (
+    BatchCoverage, ChangeType, FileChange, FilePart, Fragment, PrioritizedChange,
+    Priority, ReviewBatch,
+)
 
 
-@dataclass(frozen=True)
-class FilePart:
-    """Represents an entire file diff or a fragment of one."""
-
-    path: str
-    diff: str
-    prefix: str
-
-
-@dataclass(frozen=True)
-class ReviewBatch:
-    """Represents a complete batch ready for LLM inference."""
-
-    parts: tuple[FilePart, ...]
-    text: str
-    remaining_tokens: int
+def _legacy_items(diffs: Mapping[str, str]) -> Iterator[PrioritizedChange]:
+    """Keep the original ordered mapping interface for experimental callers."""
+    for path, diff in diffs.items():
+        # A destination-only mapping has lost the original path. Never try to
+        # recover it by parsing quoted, potentially ambiguous patch headers.
+        if re.search(r"^(?:rename|copy) (?:from|to) ", diff, re.MULTILINE):
+            raise ValueError("Renames and copies require typed changes with both paths.")
+        change = FileChange(path, None, ChangeType.MODIFIED, diff, None, None, False, None)
+        yield PrioritizedChange(change, 0, Priority.LOW, ())
 
 
-def _render(parts: list[FilePart]) -> str:
-    """Combine file metadata and diffs into a single string."""
+def _prefix(path: str, links: Mapping[str, str] | None) -> str:
+    note = links.get(path, "") if links is not None else ""
+    related = f"Related observations (verify): {note}\n" if note else ""
+    # Escape control characters in Git paths so they cannot create prompt lines.
+    label = json.dumps(path)[1:-1]
+    return f"File: {label}\n{related}Diff:\n"
 
-    return "\n\n".join(
-        part.prefix + part.diff
-        for part in parts
-    )
+
+def _fit_end(diff: str, start: int, prefix: str, ctx: ContextManager) -> int:
+    """Prefer complete hunks. Split a single oversized hunk only at Git LF boundaries."""
+    end = start
+    last_hunk = start
+    # The first hunk header belongs to the file header preceding it.
+    seen_header = start != 0
+    while end < len(diff):
+        if diff.startswith("@@ ", end):
+            if seen_header:
+                last_hunk = end
+            seen_header = True
+        newline = diff.find("\n", end)
+        candidate = len(diff) if newline == -1 else newline + 1
+        if ctx.remaining(prefix + diff[start:candidate]) < 0:
+            return last_hunk if last_hunk > start else end
+        end = candidate
+    return end
 
 
-def _split_file(
-    path: str,
-    diff: str,
-    prefix: str,
-    ctx: ContextManager
-) -> Iterator[FilePart]:
-    """
-    Split oversized file diffs into smaller fragments.
-
-    Prioritize complete Git hunks before falling back
-    to individual lines.
-    """
-
-    # Identify the starting position of each Git diff hunk
-    starts = [
-        match.start()
-        for match in re.finditer(
-            r"^@@+ ", diff, re.MULTILINE
-        )
-    ]
-
-    # Preserve the file header alongside the first hunk
-    boundaries = [0, *starts[1:], len(diff)]
-
-    for start, end in zip(boundaries, boundaries[1:]):
-
-        hunk = diff[start:end]
-
-        # Keep the entire hunk if it fits
-        if ctx.remaining(prefix + hunk) >= 0:
-            yield FilePart(path, hunk, prefix)
-            continue
-
-        # Extract the hunk header for continuation fragments
-        header = next(
-            (
-                line for line in hunk.splitlines()
-                if line.startswith("@@")
-            ),
-            ""
-        )
-
-        label = prefix
-        chunk = ""
-
-        # Split oversized hunks by complete lines
-        for line in hunk.splitlines(keepends=True):
-
-            if ctx.remaining(label + chunk + line) < 0:
-
-                # Return the current fragment
-                if chunk:
-                    yield FilePart(path, chunk, label)
-
-                    label = (
-                        prefix
-                        + f"[continued {header[:80]}]\n"
-                    )
-
-                    chunk = ""
-
-                # A single line exceeds our available capacity
-                if ctx.remaining(label + line) < 0:
-                    raise ValueError(
-                        f"{path}: one line plus metadata "
-                        "exceeds the input budget. "
-                        "Shorten linked notes or review "
-                        "this file separately."
-                    )
-
-            chunk += line
-
-        # Return any remaining fragment
-        if chunk:
-            yield FilePart(path, chunk, label)
+def _first_hunk_end(diff: str) -> int:
+    """Include the file header in the first hunk."""
+    headers = re.finditer(r"^@@ ", diff, re.MULTILINE)
+    next(headers, None)
+    second = next(headers, None)
+    return second.start() if second else len(diff)
 
 
 def iter_batches(
-    diffs: Mapping[str, str],
+    diffs: Iterable[PrioritizedChange] | Mapping[str, str],
     ctx: ContextManager,
     links: Mapping[str, str] | None = None,
+    *,
+    coverage: BatchCoverage | None = None,
 ) -> Iterator[ReviewBatch]:
+    """Pack in input order. Supply fresh coverage to continue past blocked lines.
+
+    The caller may update links after each yield. Coverage becomes complete only
+    after the generator is exhausted and all eligible ranges were emitted.
+    Without a ledger, an unbatchable range raises instead of disappearing.
     """
-    Generate review batches according to available
-    context capacity.
-
-    Preserve file ordering and prioritize complete files.
-
-    Linked observations can be updated by the orchestrator
-    between iterations, allowing earlier reviews to influence
-    subsequent batches.
-    """
-
-    def prefix_for(path: str) -> str:
-        """Construct file metadata and retrieve linked context."""
-
-        note = (
-            links.get(path, "")
-            if links is not None
-            else ""
-        )
-
-        context = (
-            f"Related observations (verify): {note}\n"
-            if note
-            else ""
-        )
-
-        return f"File: {path}\n{context}Diff:\n"
-
-    def finish(parts: list[FilePart]) -> ReviewBatch:
-        """Finalize and validate a completed review batch."""
-
-        text = _render(parts)
-        remaining = ctx.remaining(text)
-
-        if remaining < 0:
-            raise ValueError(
-                "Assembled batch exceeds the input budget."
-            )
-
-        return ReviewBatch(
-            parts=tuple(parts),
-            text=text,
-            remaining_tokens=remaining
-        )
-
-    # Initialize the current batch
+    if coverage is not None and coverage != BatchCoverage():
+        raise ValueError("Supply a fresh BatchCoverage for each batch stream.")
+    items = _legacy_items(diffs) if isinstance(diffs, Mapping) else diffs
     current: list[FilePart] = []
+    text = ""
 
-    for path, diff in diffs.items():
-
-        # Skip empty file changes
-        if not diff:
-            continue
-
-        # Construct the candidate file
-        part = FilePart(
-            path=path,
-            diff=diff,
-            prefix=prefix_for(path)
-        )
-
-        # Determine whether the candidate fits
-        # alongside the existing files
-        if current and ctx.remaining(
-            _render([*current, part])
-        ) < 0:
-
-            # Deliver the completed batch
-            yield finish(current)
-
-            # Initialize a new batch
-            current = []
-
-            # Retrieve any newly generated linked observations
-            # after the orchestrator finishes its review
-            part = FilePart(
-                path=path,
-                diff=diff,
-                prefix=prefix_for(path)
+    def finish() -> ReviewBatch:
+        remaining = ctx.remaining(text)
+        if remaining < 0:
+            raise ValueError("Assembled batch exceeds the input budget.")
+        if coverage is not None:
+            coverage.emitted.extend(
+                Fragment(part.path, part.start, part.start + len(part.diff)) for part in current
             )
+        return ReviewBatch(tuple(current), text, remaining)
 
-        # Add the complete file if it fits independently
-        if ctx.remaining(part.prefix + diff) >= 0:
-            current.append(part)
+    def blocked(path: str, start: int, end: int, reason: str) -> None:
+        if coverage is None:
+            raise ValueError(f"{path}: {reason}")
+        coverage.blocked.append(Fragment(path, start, end, reason))
+
+    for item in items:
+        change = item.change
+        path, diff = change.path, change.diff
+        if reason := exclusion_reason(change):
+            if coverage is not None:
+                coverage.excluded[path] = reason
+            continue
+        if not diff:
+            blocked(path, 0, 0, "Empty eligible patch")
             continue
 
-        # Handle files that exceed the input budget
-        for fragment in _split_file(
-            path,
-            diff,
-            part.prefix,
-            ctx
-        ):
+        start = 0
+        while start < len(diff):
+            prefix = _prefix(path, links)
+            candidate = (text + "\n\n" if current else "") + prefix
+            end = _fit_end(diff, start, candidate, ctx)
+            # Keep a whole file, or at least its first hunk, intact if a
+            # fresh batch has room. Recalculate links after yielding.
+            if current and end < len(diff):
+                first = _first_hunk_end(diff)
+                if (end == start or ctx.remaining(prefix + diff) >= 0
+                        or (end < first and ctx.remaining(prefix + diff[:first]) >= 0)):
+                    yield finish()
+                    current, text = [], ""
+                    continue
+            if end == start:
+                newline = diff.find("\n", start)
+                end = len(diff) if newline == -1 else newline + 1
+                blocked(path, start, end, "One line plus metadata exceeds the input budget")
+                start = end
+                continue
 
-            # Check whether the fragment fits
-            # within the current batch
-            if current and ctx.remaining(
-                _render([*current, fragment])
-            ) < 0:
+            fragment = diff[start:end]
+            current.append(FilePart(
+                path, fragment, prefix, start, item.priority, item.score, item.reasons,
+            ))
+            text = candidate + fragment
+            start = end
+            if start < len(diff):
+                yield finish()
+                current, text = [], ""
 
-                yield finish(current)
-                current = []
-
-            current.append(fragment)
-
-    # Deliver the final batch
     if current:
-        yield finish(current)
+        yield finish()
+    if coverage is not None:
+        coverage.exhausted = True

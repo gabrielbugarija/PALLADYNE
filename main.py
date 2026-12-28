@@ -1,18 +1,13 @@
-import httpx
-
 from config import (
     BASE_URL,
     MODEL,
-    REQUEST_TIMEOUT,
     TEMPERATURE,
     CONTEXT_WINDOW,
     MAX_OUTPUT_TOKENS
 )
+from ollama_client import InferenceError, OllamaClient
 
 
-# Constants
-BASE_URL = "http://localhost:11434/api"
-MODEL = "nemotron-3-nano:4b-q4_K_M"
 def main() -> None:
     messages = [
         {"role": "system", "content": "You are a senior software engineer."}
@@ -44,34 +39,21 @@ def main() -> None:
             print(f"Conversation length: {len(messages)} messages")
             print(f"Prompt tokens: {chat_data['prompt_eval_count']}")
 
-        except httpx.HTTPStatusError as e:
-            print(f"HTTP error: {e.response.status_code}")
-
-        except httpx.RequestError as e:
-            print(f"Connection error: {e}")
+        except (InferenceError, ValueError) as e:
+            print(f"Ollama error: {e}")
 
 
-def get_ollama_version()-> str:
-    response = httpx.get(f"{BASE_URL}/version") 
-    response.raise_for_status()
-    return response.json()["version"]
+def get_ollama_version() -> str:
+    return OllamaClient(base_url=BASE_URL, model=MODEL).version()
+
 
 def generate_response(messages: list[dict]) -> dict:
-    payload = {
-    "model": MODEL,
-    "messages": messages,
-    "stream": False,
-    "options": {
+    options = {
         "temperature": TEMPERATURE,
         "num_ctx": CONTEXT_WINDOW,
         "num_predict": MAX_OUTPUT_TOKENS
     }
-}
-
-    response = httpx.post(f"{BASE_URL}/chat",json=payload,timeout=REQUEST_TIMEOUT)
-    response.raise_for_status()
-
-    return response.json()
+    return OllamaClient(base_url=BASE_URL, model=MODEL).chat(messages, options)
 
 
 def display_response(chat_data: dict)-> None:

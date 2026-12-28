@@ -1,3 +1,4 @@
+import math
 import os
 
 # Ollama Configuration
@@ -33,7 +34,7 @@ if not 0 < MAX_OUTPUT_TOKENS < CONTEXT_WINDOW:
 if OVERHEAD_TOKENS < 0 or MAX_LINK_TOKENS < 0:
     raise ValueError("Token budgets cannot be negative.")
 
-if REQUEST_TIMEOUT <= 0:
+if not math.isfinite(REQUEST_TIMEOUT) or REQUEST_TIMEOUT <= 0:
     raise ValueError("Request timeout must be positive.")
 
 if not 0 <= TEMPERATURE <= 2:
